@@ -4,6 +4,12 @@
 # executed. Depends on lib/git-helpers.sh and lib/kernel-helpers.sh.
 #
 
+_SUSFS_APPLY_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if ! declare -F parse_ksu_capabilities >/dev/null 2>&1; then
+  # shellcheck source=profile-data.sh
+  . "${_SUSFS_APPLY_LIB_DIR}/profile-data.sh"
+fi
+
 version_is_at_least() {
   local actual="$1"
   local minimum="$2"
@@ -11,10 +17,8 @@ version_is_at_least() {
 }
 
 is_sukisu_susfs_variant() {
-  case "${KSU_TYPE:-}" in
-    SukiSU-Ultra-with-susfs-KPM|SukiSU-Ultra-with-susfs-nomount-KPM|SukiSU-Ultra-with-susfs-zeromount-KPM) return 0 ;;
-    *) return 1 ;;
-  esac
+  parse_ksu_capabilities "${KSU_TYPE:-None}" 2>/dev/null || return 1
+  [[ "$ROOT_FLAVOR" == sukisu && "$ENABLE_SUSFS" == 1 ]]
 }
 
 apply_susfs_task_mmu_fix() {
@@ -91,6 +95,55 @@ apply_susfs_super_fix() {
   return 1
 }
 
+apply_susfs_memory_fix() {
+  local reject="$1"
+  local file="mm/memory.c"
+  local block additions
+
+  block=$'#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n#include <linux/susfs_def.h>\n#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP'
+
+  # Recover only the known include-only hunk. Other memory.c rejects are fatal.
+  additions="$(awk '
+    /^@@ / { hunks++; next }
+    hunks && /^-/ { removed = 1 }
+    hunks && /^\+/ { print substr($0, 2) }
+    END { if (hunks != 1 || removed) exit 1 }
+  ' "$reject")" || return 1
+  [[ "$additions" == "$block" ]] || return 1
+  grep -Fq 'susfs_def.h' "$file" && return 1
+
+  if insert_block_before_first_match "$file" '#include <linux/swap_slots.h>' "$block" 'susfs_def.h'; then
+    echo "[+] Applied fallback susfs include fix to memory.c."
+    return 0
+  fi
+
+  echo "[-] Could not find a stable insertion point in $file."
+  return 1
+}
+
+apply_susfs_stat_fix() {
+  local reject="$1" digest adjusted_patch
+
+  # The reviewed 5.15 vfs_statx hunk is shared by the v2.3.0 and v2.4.0 pins.
+  # GNU patch can report different offsets, so only hash the hunk body.
+  digest="$(tail -n +4 "$reject" | sha256sum | awk '{print $1}')" || return 1
+  [[ "$digest" == bc84a7bf7511057ea6c93e81b251ccc93e30eaeffb0f588179c07934b67c5044 ]] || return 1
+
+  # crDroid now checks the getattr result before using stat. Treat its guard
+  # as context and require git apply to match the rest of the hunk exactly.
+  adjusted_patch="$(awk '
+    NR == 1 { print "--- fs/stat.c"; next }
+    NR == 2 { print "+++ fs/stat.c"; next }
+    { print }
+    $0 == " \terror = vfs_getattr(&path, stat, request_mask, flags);" {
+      print " \tif (error)"
+      print " \t\tgoto out_path;"
+    }
+  ' "$reject")" || return 1
+  git apply --recount -p0 <<< "$adjusted_patch" || return 1
+  echo '[+] Applied SUSFS stat patch while preserving the crDroid getattr error path.'
+}
+
 resolve_known_susfs_rejects() {
   local reject
   local unknown=0
@@ -109,6 +162,12 @@ resolve_known_susfs_rejects() {
         ;;
       ./fs/super.c.rej)
         grep -q 'susfs_def.h' "$reject" && apply_susfs_super_fix || unknown=1
+        ;;
+      ./mm/memory.c.rej)
+        apply_susfs_memory_fix "$reject" || unknown=1
+        ;;
+      ./fs/stat.c.rej)
+        apply_susfs_stat_fix "$reject" || unknown=1
         ;;
       *)
         unknown=1
@@ -417,15 +476,7 @@ apply_susfs_full() {
   ksu_kernel_dir="$(readlink -f "${ksu_driver_dir}/kernelsu")"
   ksu_repo_dir="$(dirname "${ksu_kernel_dir}")"
 
-  rm -rf susfs
-  git init -q susfs
-  git -C susfs remote add origin "$SUSFS_REPO"
-  git_fetch_retry susfs --depth=1 --no-tags origin "$susfs_commit"
-  git -C susfs checkout -q --detach FETCH_HEAD
-  test "$(git -C susfs rev-parse HEAD)" = "$susfs_commit" || {
-    echo "::error::susfs checkout does not match resolved commit $susfs_commit ($susfs_ref)."
-    exit 1
-  }
+  git_checkout_pinned_commit "$SUSFS_REPO" "$susfs_commit" susfs "susfs ($susfs_ref)" || exit 1
 
   : "${SUSFS_MIN_VERSION:?SUSFS_MIN_VERSION must be resolved before applying SUSFS}"
   SUSFS_VERSION="$(sed -nE 's/^#define SUSFS_VERSION "v?([^"]+)"/\1/p' \
@@ -452,17 +503,18 @@ apply_susfs_full() {
   cp ./susfs/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch "${ksu_repo_dir}/"
   mkdir -p "${ksu_kernel_dir}/include/linux"
   cp ./susfs/kernel_patches/include/linux/* "${ksu_kernel_dir}/include/linux/"
-  if [[ "$KSU_TYPE" == FinaSU* ]]; then
+  parse_ksu_capabilities "${KSU_TYPE:-None}" || exit 1
+  if [[ "$ROOT_FLAVOR" == finasu ]]; then
     # FinaSU already implements the complete driver interface. The generic
     # 10-patch replaces its hooks and must never be applied to this driver.
     verify_finasu_susfs_inputs "$ksu_kernel_dir" susfs "$susfs_ref" "$susfs_commit"
   else
     patch_kernelsu_for_susfs "${ksu_repo_dir}" "${ksu_kernel_dir}"
   fi
-  if [[ "$KSU_TYPE" == BakaSU* ]]; then
+  if [[ "$ROOT_FLAVOR" == bakasu ]]; then
     patch_bakasu_susfs_runtime_compat "${ksu_kernel_dir}"
   fi
-  if [[ "$KSU_TYPE" != FinaSU* ]]; then
+  if [[ "$ROOT_FLAVOR" != finasu && ( "$ROOT_FLAVOR" != sukisu || "$ENABLE_ZEROMOUNT" == 1 ) ]]; then
     patch_susfs_selinux_hide_compat "${ksu_kernel_dir}"
   fi
 
@@ -490,6 +542,9 @@ apply_susfs_full() {
   fi
 
   patch_susfs_kernelsu_layout
+  if grep -Fq 'security_sb_statfs(' fs/susfs.c && ! grep -Fq '<linux/security.h>' fs/susfs.c; then
+    insert_line_before_first_match fs/susfs.c '#include <linux/susfs.h>' '#include <linux/security.h>'
+  fi
 
   # Export for downstream verification
   export KSU_KERNEL_DIR="$ksu_kernel_dir"

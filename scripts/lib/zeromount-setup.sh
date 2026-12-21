@@ -4,17 +4,18 @@
 # Depends on lib/git-helpers.sh and an already-applied SUSFS integration.
 #
 
+# shellcheck source=pins.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/pins.sh"
+
 zeromount_patch_sha256() {
-  case "$1" in
-    android13-5.10) echo "8c732bed88c2a4edb705aed8d4078f082c864003f5768cb1e89e4e34ac2a30ad" ;;
-    android13-5.15) echo "ff80cb950813c1e763cb588eb2d88ed9fcb6abccb6238dc50be1072b89f65d77" ;;
-    android14-5.15) echo "0eb3fb10de60dfad83f8304b531eaf52649322043782e9fcdcacf5fc46419179" ;;
-    android14-6.1)  echo "5ee951743cfff33951b6b9ceef3dd8f97d34610311c689bf32095bdec2023e72" ;;
-    *)
-      echo "::error::No ZeroMount patch checksum is pinned for $1" >&2
-      return 1
-      ;;
-  esac
+  local gki_tag="$1"
+  local digest="${ZEROMOUNT_PATCH_SHA256S[$gki_tag]:-}"
+
+  if [[ -z "$digest" ]]; then
+    echo "::error::No ZeroMount patch checksum is pinned for $gki_tag" >&2
+    return 1
+  fi
+  printf '%s\n' "$digest"
 }
 
 repair_zeromount_stat_declaration() {
@@ -94,15 +95,7 @@ install_zeromount() {
       ;;
   esac
 
-  rm -rf "$repo_dir"
-  git init -q "$repo_dir"
-  git -C "$repo_dir" remote add origin "$repo"
-  git_fetch_retry "$repo_dir" --depth=1 --no-tags origin "$commit"
-  git -C "$repo_dir" checkout -q --detach FETCH_HEAD
-  test "$(git -C "$repo_dir" rev-parse HEAD)" = "$commit" || {
-    echo "::error::ZeroMount patch checkout does not match resolved commit $commit."
-    exit 1
-  }
+  git_checkout_pinned_commit "$repo" "$commit" "$repo_dir" "ZeroMount patches" || exit 1
 
   patch_file="${repo_dir}/${gki_tag}/SukiSU-Ultra/patches/60_zeromount-${gki_tag}.patch"
   test -s "$patch_file" || {
@@ -129,6 +122,13 @@ install_zeromount() {
   # hook. Android kernels build as GNU89 with declaration-after-statement
   # promoted to an error, so normalize that known combined-feature layout.
   repair_zeromount_stat_declaration fs/stat.c
+  # On the 5.10 tree, ZeroMount can place the existing prototype below a
+  # SUSFS caller when the vendor statfs layout differs from the patch base.
+  local statfs_decl='extern int susfs_sus_kstat_spoof_vfs_statfs(struct inode *inode, struct kstatfs *buf, bool *is_fuse);'
+  if [[ "$gki_tag" == android13-5.10 ]] && grep -Fxq "$statfs_decl" fs/statfs.c; then
+    sed -i '/^extern int susfs_sus_kstat_spoof_vfs_statfs(/d' fs/statfs.c
+    insert_line_before_first_match fs/statfs.c '#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT' "$statfs_decl"
+  fi
 
   if find . -type f -name '*.rej' -print -quit | grep -q .; then
     echo "::error::ZeroMount integration left patch reject files."

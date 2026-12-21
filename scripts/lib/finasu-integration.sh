@@ -1,16 +1,22 @@
 #!/usr/bin/env bash
 # Built-in integration checks for the reviewed FinaSU release.
+_FINASU_INTEGRATION_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=finasu-release.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/finasu-release.sh"
+. "${_FINASU_INTEGRATION_LIB_DIR}/finasu-release.sh"
+if ! declare -F parse_ksu_capabilities >/dev/null 2>&1; then
+  # shellcheck source=profile-data.sh
+  . "${_FINASU_INTEGRATION_LIB_DIR}/profile-data.sh"
+fi
 
 apply_finasu_compat() {
-  [[ "$KSU_TYPE" == FinaSU* ]] || return 0
+  parse_ksu_capabilities "${KSU_TYPE:-None}" || return 1
+  [[ "$ROOT_FLAVOR" == finasu ]] || return 0
   local patch_file
   if [[ "$(git -C "$KSU_REPO_DIR" rev-parse HEAD)" != "$FINASU_COMMIT" ]]; then
     echo "::error::FinaSU compatibility patch requires $FINASU_RELEASE ($FINASU_COMMIT)."
     return 1
   fi
-  patch_file="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../patches/finasu-netisolate-stack.patch"
+  patch_file="${_FINASU_INTEGRATION_LIB_DIR}/../patches/finasu-netisolate-stack.patch"
   if ! git -C "$KSU_REPO_DIR" apply --reverse --check "$patch_file" 2>/dev/null; then
     git -C "$KSU_REPO_DIR" apply --check "$patch_file" || return 1
     git -C "$KSU_REPO_DIR" apply "$patch_file" || return 1
@@ -50,20 +56,18 @@ PY
 install_finasu_nomount() {
   local source_dir="$KSU_REPO_DIR/userspace/nomount/kernel/src"
   [[ "$(git -C "$KSU_REPO_DIR" rev-parse HEAD)" == "$FINASU_COMMIT" && "$NOMOUNT_COMMIT" == "$FINASU_COMMIT" ]] || return 1
-  # These are the byte-identical v2.2.0 sources recorded in FinaSU's UPSTREAM.md.
-  # Do not follow NoMount master: its wire ABI may outgrow the paired ksud.
+  # These are FinaSU's reviewed v2.3.1 sources, paired with the ksud wire ABI.
   (
     cd "$source_dir" || exit 1
-    sha256sum --check <<'SUMS'
-25452d96684d066446fbd1b433f4fdeab1c5b0ade11701d9b46bb8dfb5acfc1b  nomount.c
-8f15ffcb4b998d8a05219b793cf22c0e25a383296376fc49a331e07bc7c93766  nomount.h
-1df7ad3589a282128f797f7a46b28aee315d080550aae26b681a898f11c7abc7  Kconfig
-1191fe9ef8e2f3549419fd90a118fbe3d11fc02a04b6353bae0e81be27e03e62  Makefile
-SUMS
+    printf '%s  %s\n' \
+      "${FINASU_NOMOUNT_SHA256[nomount.c]}" nomount.c \
+      "${FINASU_NOMOUNT_SHA256[nomount.h]}" nomount.h \
+      "${FINASU_NOMOUNT_SHA256[Kconfig]}" Kconfig \
+      "${FINASU_NOMOUNT_SHA256[Makefile]}" Makefile | sha256sum --check
   ) || return 1
   wire_nomount_source "$source_dir" "$NOMOUNT_REF" "$NOMOUNT_COMMIT"
-  [[ "$NOMOUNT_VERSION" == 22 ]] || {
-    echo '::error::FinaSU requires its vendored NoMount API v22 driver.'
+  [[ "$NOMOUNT_VERSION" == "$FINASU_NOMOUNT_API" ]] || {
+    echo "::error::FinaSU requires its vendored NoMount API v$FINASU_NOMOUNT_API driver."
     return 1
   }
 }
